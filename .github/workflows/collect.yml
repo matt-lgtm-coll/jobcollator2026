@@ -6,7 +6,12 @@ on:
     # ≈ 11:00 local in winter (CET, UTC+1) — GitHub Actions cron is
     # UTC-only, so the local time drifts ~1h across the DST changeovers.
     - cron: "0 10 * * *"
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      notify:
+        description: "Send the Telegram notification"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -37,9 +42,12 @@ jobs:
         # succeeded.
         continue-on-error: true
         env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python -m jobcollator.collect
+          # Manual runs can switch Telegram off (notify=false), e.g. a
+          # same-day refresh that would otherwise re-send the same list.
+          TELEGRAM_BOT_TOKEN: ${{ inputs.notify != false && secrets.TELEGRAM_BOT_TOKEN || '' }}
+          TELEGRAM_CHAT_ID: ${{ inputs.notify != false && secrets.TELEGRAM_CHAT_ID || '' }}
+          NO_NOTIFY: ${{ inputs.notify == false && '--no-notify' || '' }}
+        run: python -m jobcollator.collect $NO_NOTIFY
 
       - name: Commit updated job data
         run: |
