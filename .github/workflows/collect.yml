@@ -1,11 +1,11 @@
 name: Collect job postings
 
 on:
-  schedule:
-    # 10:00 UTC ≈ noon Europe/Copenhagen in summer (CEST, UTC+2),
-    # ≈ 11:00 local in winter (CET, UTC+1) — GitHub Actions cron is
-    # UTC-only, so the local time drifts ~1h across the DST changeovers.
-    - cron: "0 10 * * *"
+  # Started once a day by the Google Apps Script timer (see
+  # job-tracker/google-timer-setup.md), which calls the workflow_dispatch
+  # API. There is deliberately no `schedule:` trigger: GitHub's cron fired
+  # 8-12 hours late and re-sent the same Telegram list a second time.
+  # To run by hand: Actions -> Collect job postings -> Run workflow.
   workflow_dispatch: {}
 
 permissions:
