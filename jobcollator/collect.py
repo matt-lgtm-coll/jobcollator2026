@@ -44,6 +44,33 @@ def save_companies(path: Path, companies):
         f.write("\n")
 
 
+# Engines whose failures get one more try at the end of the run. Workday has
+# been rate-limiting (HTTP 429) GitHub's runners since 2026-11-16, and a
+# second attempt a few minutes later sometimes gets through.
+RETRY_ENGINES = {"workday"}
+RETRY_PAUSE = 120  # seconds to wait before the retry pass
+RETRY_GAP = 15     # seconds between companies in the retry pass
+
+
+def _fetch_and_record(conn, engine, company, start_url, session, run_date):
+    """Fetch one company and record a success. Returns None on success, or
+    the error text on failure (the caller decides whether to record it)."""
+    name = company["name"]
+    try:
+        postings = engine.fetch(name, start_url, session, location_filter=company.get("location_filter"))
+    except FetchError as e:
+        print(f"[{name}] FAILED: {e}")
+        return str(e)
+    except Exception as e:  # noqa: BLE001 - keep collecting other companies
+        print(f"[{name}] FAILED (unexpected {type(e).__name__}): {e}")
+        return f"{type(e).__name__}: {e}"
+
+    stats = db.record_success(conn, name, postings, run_date=run_date)
+    print(f"[{name}] {stats['total']} postings "
+          f"(+{stats['new']} new, {stats['updated']} updated, {stats['removed']} removed)")
+    return None
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--companies", type=Path, default=DEFAULT_COMPANIES_PATH)
@@ -60,6 +87,7 @@ def main(argv=None):
     companies_dirty = False
     exit_code = 0
     failed_companies = []
+    retry_later = []
 
     for company in companies:
         name = company["name"]
@@ -88,26 +116,32 @@ def main(argv=None):
             failed_companies.append(name)
             continue
 
-        try:
-            postings = engine.fetch(name, start_url, session, location_filter=company.get("location_filter"))
-        except FetchError as e:
-            print(f"[{name}] FAILED: {e}")
-            db.record_failure(conn, name, str(e), run_date=run_date)
-            exit_code = 1
-            failed_companies.append(name)
-            continue
-        except Exception as e:  # noqa: BLE001 - keep collecting other companies
-            print(f"[{name}] FAILED (unexpected {type(e).__name__}): {e}")
-            db.record_failure(conn, name, f"{type(e).__name__}: {e}", run_date=run_date)
-            exit_code = 1
-            failed_companies.append(name)
-            continue
-
-        stats = db.record_success(conn, name, postings, run_date=run_date)
-        print(f"[{name}] {stats['total']} postings "
-              f"(+{stats['new']} new, {stats['updated']} updated, {stats['removed']} removed)")
+        error = _fetch_and_record(conn, engine, company, start_url, session, run_date)
+        if error is not None:
+            if engine_name in RETRY_ENGINES:
+                # Don't record the failure yet: retried once below, after
+                # every other company, once the rate limit has had time to ease.
+                print(f"[{name}] will retry at the end of the run")
+                retry_later.append((company, engine, start_url))
+            else:
+                db.record_failure(conn, name, error, run_date=run_date)
+                exit_code = 1
+                failed_companies.append(name)
 
         time.sleep(1)  # be polite between companies
+
+    if retry_later:
+        print(f"\nRetrying {len(retry_later)} failed Workday compan"
+              f"{'y' if len(retry_later) == 1 else 'ies'} after a {RETRY_PAUSE}s pause...")
+        time.sleep(RETRY_PAUSE)
+        for company, engine, start_url in retry_later:
+            name = company["name"]
+            error = _fetch_and_record(conn, engine, company, start_url, session, run_date)
+            if error is not None:
+                db.record_failure(conn, name, error, run_date=run_date)
+                exit_code = 1
+                failed_companies.append(name)
+            time.sleep(RETRY_GAP)
 
     if companies_dirty:
         save_companies(args.companies, companies)
