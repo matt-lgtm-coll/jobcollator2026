@@ -8,6 +8,21 @@ USER_AGENT = (
 )
 
 
+# Longest single wait between retries, in seconds. A 429's Retry-After header
+# is honoured up to this cap: urllib3 would otherwise sleep for whatever the
+# server asks, and on 2026-11-20 a run hung for 6 hours until GitHub
+# cancelled it.
+MAX_RETRY_WAIT = 60
+
+
+class CappedRetry(Retry):
+    def get_retry_after(self, response):
+        retry_after = super().get_retry_after(response)
+        if retry_after is None:
+            return None
+        return min(retry_after, MAX_RETRY_WAIT)
+
+
 def new_session() -> requests.Session:
     session = requests.Session()
     session.headers.update({"User-Agent": USER_AGENT, "Accept-Language": "en"})
@@ -18,9 +33,10 @@ def new_session() -> requests.Session:
     # — with a transient 502 that a plain retry a moment later sails through.
     # Retry automatically so a single flaky response doesn't fail a whole
     # company's collection.
-    retry = Retry(
+    retry = CappedRetry(
         total=4,
         backoff_factor=1.5,
+        backoff_max=MAX_RETRY_WAIT,
         status_forcelist=[429, 502, 503, 504],
         allowed_methods=["GET", "POST"],
     )

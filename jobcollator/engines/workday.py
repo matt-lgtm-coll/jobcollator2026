@@ -12,6 +12,7 @@ Novartis's career site), so a single connector like this covers many
 companies just by pointing it at their career site's start URL.
 """
 import re
+import time
 from datetime import date, timedelta
 from urllib.parse import urlparse
 
@@ -21,6 +22,22 @@ PAGE_LIMIT = 20
 MAX_PAGES = 300  # safety valve: 300 * 20 = 6000 postings
 
 _LOCALE_RE = re.compile(r"^[a-z]{2}(-[A-Z]{2})?$")
+
+# Minimum gap, in seconds, between any two Workday requests in a run, across
+# all tenants. Since 2026-11-16 Workday has answered most requests from
+# GitHub's runners with HTTP 429 (too many requests); the previous pace was
+# back-to-back requests with only 1s between companies.
+MIN_REQUEST_GAP = 4.0
+_last_request_at = 0.0
+
+
+def _pace():
+    """Sleep until MIN_REQUEST_GAP has passed since the last Workday request."""
+    global _last_request_at
+    wait = _last_request_at + MIN_REQUEST_GAP - time.monotonic()
+    if wait > 0:
+        time.sleep(wait)
+    _last_request_at = time.monotonic()
 
 
 def _parse_tenant_site(start_url: str):
@@ -74,6 +91,7 @@ def fetch_description(session, url: str) -> str:
     # external_path already starts with "/job/..." (it's everything after
     # the site segment in fetch()'s constructed URL), so no extra "/job"
     # here — that would 422 with a doubled-up path.
+    _pace()
     resp = session.get(f"{base}/wday/cxs/{tenant}/{site}{external_path}", timeout=30)
     session.cookies.clear()
     _check_not_maintenance("(job description fetch)", resp)
@@ -161,6 +179,7 @@ def _fetch_pages(name, api_url, base, site, session, applied_facets, search_text
     total = None
 
     for _ in range(MAX_PAGES):
+        _pace()
         resp = session.post(
             api_url,
             json={"appliedFacets": applied_facets, "limit": PAGE_LIMIT, "offset": offset, "searchText": search_text},
@@ -232,6 +251,7 @@ def fetch(name: str, start_url: str, session, location_filter: str = None) -> li
         # One cheap request to discover which location-facet ids match the
         # filter, then apply those server-side so we don't paginate through
         # postings we're going to throw away anyway.
+        _pace()
         probe = session.post(
             api_url,
             json={"appliedFacets": {}, "limit": 1, "offset": 0, "searchText": ""},

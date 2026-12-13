@@ -18,6 +18,8 @@ concurrency:
 jobs:
   collect:
     runs-on: ubuntu-latest
+    # Backstop so a stuck run is stopped long before GitHub's 6-hour limit.
+    timeout-minutes: 60
     permissions:
       contents: write
     steps:
@@ -61,6 +63,8 @@ jobs:
   deploy:
     needs: collect
     runs-on: ubuntu-latest
+    # Backstop so a stuck run is stopped long before GitHub's 6-hour limit.
+    timeout-minutes: 60
     permissions:
       pages: write
       id-token: write
