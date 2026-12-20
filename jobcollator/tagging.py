@@ -84,7 +84,7 @@ def match_tags(title: str, category: str, tags_config: list[dict], jd_text: str 
     return matched
 
 
-def backfill_descriptions(conn, session, companies: list[dict], delay: float = 0.3) -> int:
+def backfill_descriptions(conn, session, companies: list[dict], delay: float = 0.3, skip_engines=()) -> int:
     """Fetch and cache jd_text for every active posting that doesn't have
     one yet. Each engine may define its own `fetch_description(session,
     url) -> str` when the generic "fetch the URL, strip tags" approach
@@ -102,6 +102,8 @@ def backfill_descriptions(conn, session, companies: list[dict], delay: float = 0
 
     for job in pending:
         engine_name = engine_by_company.get(job["company"])
+        if engine_name in skip_engines:
+            continue
         engine = ENGINES.get(engine_name) if engine_name else None
         fetch_fn = getattr(engine, "fetch_description", None) or fetch_description_default
 

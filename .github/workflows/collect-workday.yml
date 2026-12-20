@@ -1,0 +1,55 @@
+name: Collect Workday postings (home computer)
+
+# Workday blocks GitHub's cloud servers (HTTP 429 since 2026-11-16), so the
+# Workday companies are fetched on a self-hosted runner on Mattias's
+# computer instead. This saves data/workday_results.json; the main
+# "Collect job postings" run then reads it rather than calling Workday.
+#
+# Started by the Google Apps Script timer (startWorkdayRun) shortly before
+# the main run. If the computer is off, the job waits until the runner comes
+# back online; the main run uses results up to 30 hours old.
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: workday-home
+  cancel-in-progress: false
+
+jobs:
+  workday:
+    runs-on: [self-hosted, workday-home]
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: python -m pip install -r requirements.txt
+
+      - name: Fetch Workday companies
+        # Exits 1 if any company still failed after the retry; the results
+        # for the others are still worth saving.
+        continue-on-error: true
+        run: python -m jobcollator.workday_home
+
+      - name: Commit Workday results
+        run: |
+          git config user.name "job-collator-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add data/workday_results.json
+          if git diff --quiet --cached; then exit 0; fi
+          git commit -m "Workday results from home computer $(date -u +%Y-%m-%dT%H:%MZ)"
+          # The main run may have pushed meanwhile; it never touches this file.
+          for i in 1 2 3 4; do
+            git pull --rebase origin main && git push origin HEAD:main && exit 0
+            sleep $((i * 10))
+          done
+          exit 1
