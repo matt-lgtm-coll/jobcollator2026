@@ -1,12 +1,25 @@
 name: Collect job postings
 
 on:
-  # Started once a day by the Google Apps Script timer (see
-  # job-tracker/google-timer-setup.md), which calls the workflow_dispatch
-  # API. There is deliberately no `schedule:` trigger: GitHub's cron fired
-  # 8-12 hours late and re-sent the same Telegram list a second time.
-  # To run by hand: Actions -> Collect job postings -> Run workflow.
-  workflow_dispatch: {}
+  # Normally started when the home computer's Workday run finishes
+  # (collect-workday.yml, itself started by the Google Apps Script timer),
+  # so the day's update is one chain: Workday at home, then everything else
+  # here. Runs whether the Workday run succeeded or failed.
+  workflow_run:
+    workflows: ["Collect Workday postings (home computer)"]
+    types: [completed]
+  # Backup: the Google timer's startJobTracker still dispatches this a few
+  # hours later, for days the home computer is off. The gate job below
+  # skips it if today's update already ran. There is deliberately no
+  # `schedule:` trigger: GitHub's cron fired 8-12 hours late.
+  # To run by hand: Actions -> Collect job postings -> Run workflow, and
+  # tick "force" to run again on a day that already has an update.
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Run even if today's update already ran"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -16,7 +29,32 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # One update (and one Telegram message) per day: skip if today's
+  # "Automated data update" commit already exists. A Workday run that
+  # finishes later than that is picked up by the next day's run.
+  gate:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 50
+      - id: check
+        env:
+          FORCE: ${{ github.event.inputs.force }}
+        run: |
+          today=$(date -u +%Y-%m-%d)
+          if [ "$FORCE" != "true" ] && git log --format=%s | grep -qx "Automated data update $today"; then
+            echo "Today's update ($today) already ran; skipping."
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
   collect:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-latest
     # Backstop so a stuck run is stopped long before GitHub's 6-hour limit.
     timeout-minutes: 60
