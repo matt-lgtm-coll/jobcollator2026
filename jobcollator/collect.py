@@ -8,14 +8,15 @@ import argparse
 import json
 import sys
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from . import db, notify_telegram, report, tagging
 from .detect import detect
 from .engines import ENGINES
-from .engines.base import FetchError
+from .engines.base import FetchError, JobPosting
 from .http import new_session
+from .workday_results import load_results
 
 DEFAULT_COMPANIES_PATH = Path(__file__).resolve().parent.parent / "companies.json"
 REPORT_PATH = Path(__file__).resolve().parent.parent / "data" / "report.html"
@@ -71,12 +72,44 @@ def _fetch_and_record(conn, engine, company, start_url, session, run_date):
     return None
 
 
+# How old saved Workday results (see workday_home.py) may be and still be
+# used. Older ones are recorded as a failure so the report shows the gap.
+WORKDAY_RESULTS_MAX_AGE = timedelta(hours=30)
+
+
+def _record_from_saved(conn, company, saved, run_date):
+    """Record a Workday company from the results file written on the home
+    computer. Returns None on success, or the error text."""
+    name = company["name"]
+    entry = (saved or {}).get("companies", {}).get(name)
+    if not entry or "fetched_at" not in entry:
+        return f"{name}: no Workday results from the home computer yet"
+    fetched_at = datetime.fromisoformat(entry["fetched_at"])
+    if datetime.now(timezone.utc) - fetched_at > WORKDAY_RESULTS_MAX_AGE:
+        detail = f" (last error: {entry['last_error']})" if entry.get("last_error") else ""
+        return (f"{name}: Workday results from the home computer are out of date, "
+                f"last fetched {entry['fetched_at']}{detail}")
+
+    fields = JobPosting.__dataclass_fields__
+    postings = [JobPosting(**{k: v for k, v in row.items() if k in fields}) for row in entry["postings"]]
+    stats = db.record_success(conn, name, postings, run_date=run_date)
+    for row in entry["postings"]:
+        if row.get("jd_text"):
+            db.set_jd_text(conn, name, row["external_id"], row["jd_text"])
+    print(f"[{name}] {stats['total']} postings from home computer, fetched {entry['fetched_at']} "
+          f"(+{stats['new']} new, {stats['updated']} updated, {stats['removed']} removed)")
+    return None
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--companies", type=Path, default=DEFAULT_COMPANIES_PATH)
     parser.add_argument("--report", type=Path, default=REPORT_PATH)
     parser.add_argument("--no-notify", action="store_true",
                         help="skip the Telegram notification (e.g. for manual dashboard refreshes)")
+    parser.add_argument("--workday-results", type=Path, default=None,
+                        help="use Workday results saved by workday_home.py instead of calling "
+                             "Workday (which blocks GitHub's servers)")
     args = parser.parse_args(argv)
 
     companies = load_companies(args.companies)
@@ -88,6 +121,9 @@ def main(argv=None):
     exit_code = 0
     failed_companies = []
     retry_later = []
+    saved_workday = None
+    if args.workday_results:
+        saved_workday = load_results(args.workday_results)
 
     for company in companies:
         name = company["name"]
@@ -114,6 +150,15 @@ def main(argv=None):
             db.record_failure(conn, name, f"unknown engine '{engine_name}'", run_date=run_date)
             exit_code = 1
             failed_companies.append(name)
+            continue
+
+        if engine_name == "workday" and args.workday_results:
+            error = _record_from_saved(conn, company, saved_workday, run_date)
+            if error is not None:
+                print(f"[{name}] FAILED: {error}")
+                db.record_failure(conn, name, error, run_date=run_date)
+                exit_code = 1
+                failed_companies.append(name)
             continue
 
         error = _fetch_and_record(conn, engine, company, start_url, session, run_date)
@@ -146,7 +191,10 @@ def main(argv=None):
     if companies_dirty:
         save_companies(args.companies, companies)
 
-    fetched = tagging.backfill_descriptions(conn, session, companies)
+    # With --workday-results, descriptions came from the saved file; asking
+    # Workday from here for any it lacks would just get HTTP 429 again.
+    fetched = tagging.backfill_descriptions(
+        conn, session, companies, skip_engines={"workday"} if args.workday_results else ())
     if fetched:
         print(f"\nFetched job descriptions for {fetched} posting(s) new to interest-tag matching")
 
