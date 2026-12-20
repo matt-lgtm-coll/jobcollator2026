@@ -22,9 +22,13 @@ jobs:
   workday:
     runs-on: [self-hosted, workday-home]
     timeout-minutes: 30
+    # The home runner is a Windows PC without bash, so the steps use
+    # Windows PowerShell, which every Windows machine has.
     defaults:
       run:
-        shell: bash
+        shell: powershell
+    env:
+      PYTHONUTF8: "1"  # job titles with characters the Windows console code page lacks
     steps:
       - uses: actions/checkout@v4
 
@@ -45,11 +49,18 @@ jobs:
           git config user.name "job-collator-bot"
           git config user.email "actions@users.noreply.github.com"
           git add data/workday_results.json
-          if git diff --quiet --cached; then exit 0; fi
-          git commit -m "Workday results from home computer $(date -u +%Y-%m-%dT%H:%MZ)"
+          git diff --quiet --cached
+          if ($LASTEXITCODE -eq 0) { Write-Output "No changes"; exit 0 }
+          $stamp = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mmZ")
+          git commit -m "Workday results from home computer $stamp"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
           # The main run may have pushed meanwhile; it never touches this file.
-          for i in 1 2 3 4; do
-            git pull --rebase origin main && git push origin HEAD:main && exit 0
-            sleep $((i * 10))
-          done
+          foreach ($i in 1..4) {
+            git pull --rebase origin main
+            if ($LASTEXITCODE -eq 0) {
+              git push origin HEAD:main
+              if ($LASTEXITCODE -eq 0) { exit 0 }
+            }
+            Start-Sleep -Seconds (10 * $i)
+          }
           exit 1
